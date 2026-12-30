@@ -487,6 +487,66 @@ function setSyncDot(st){
   if(st==='on') dot.classList.add('on');
   if(st==='err') dot.classList.add('err');
 }
+// ======================================================================
+// GASTO RÁPIDO — recebe os gastos enviados pelo Atalho do iPhone
+// ======================================================================
+let gastosUnsub = null;
+let filaGastos = Promise.resolve();
+const CATS_COMPRAS = ['mercado','farmacia'];  // vão para "Compras semanais"
+
+function somarGasto(data, g){
+  const valor = parseFloat(String(g.valor||'').replace(/[^0-9,.]/g,'').replace(',', '.'));
+  const label = String(g.categoria||'').replace(/[<>"&]/g,'').trim().slice(0,40) || 'Outros';
+  const id = data.peopleOrder.find(i=> slugify(data.people[i].name||i) === slugify(String(g.pessoa||''))) || data.peopleOrder[0];
+  if(!(valor>0) || !id) return null;
+  const p = data.people[id];
+  const hoje = new Date();
+  const d = /^(\d{4})-(\d{2})-(\d{2})/.exec(g.data||'');
+  const mes = d ? +d[2]-1 : hoje.getMonth();
+  const dia = d ? +d[3] : hoje.getDate();
+  const m = p.state[mes];
+  if(!m) return null;
+  const soma = v => Math.round(((+v||0)+valor)*100)/100;
+  const base = slugify(label);
+  if(CATS_COMPRAS.includes(base)){
+    if(!m.compras) m.compras = m.weeks.map(()=>0);
+    const sem = Math.min(Math.floor((dia-1)/7), m.compras.length-1);
+    m.compras[sem] = soma(m.compras[sem]);
+  } else {
+    let cat = p.EXP_CATS.find(c=> slugify(c.label) === base);
+    if(!cat){
+      cat = {key: uniqueKey(base, p.EXP_CATS), label, def:0};
+      p.EXP_CATS.push(cat);
+      p.state.forEach(x=>{ x.contas[cat.key] = 0; });
+    }
+    m.contas[cat.key] = soma(m.contas[cat.key]);
+  }
+  return `€${valor.toFixed(2).replace('.', ',')} em ${label}`;
+}
+
+function ouvirGastos(ref){
+  if(gastosUnsub) gastosUnsub();
+  gastosUnsub = ref.collection('gastos').onSnapshot(snap=>{
+    snap.docs.forEach(item=>{
+      // transação: soma e apaga de uma vez, para nunca contar o mesmo gasto duas vezes
+      filaGastos = filaGastos.then(()=> db.runTransaction(async t=>{
+        const gasto = await t.get(item.ref);
+        const principal = await t.get(ref);
+        if(!gasto.exists || !principal.exists) return null;
+        const data = normalizeSavedData(principal.data());
+        if(!data) return null;
+        const msg = somarGasto(data, gasto.data());
+        if(!msg) return null;  // gasto inválido ou nenhuma pessoa criada: fica guardado
+        data.savedAt = new Date().toISOString();
+        t.set(ref, data);
+        t.delete(item.ref);
+        return msg;
+      })).then(msg=>{ if(msg) flashSaveStatus("Gasto adicionado: " + msg, 5000); })
+        .catch(err=>{ console.error(err); flashSyncStatus("Não consegui importar um gasto", 5000); });
+    });
+  }, err=>{ console.error(err); flashSyncStatus("Sem permissão para ler os gastos rápidos (ver regras do Firebase)", 6000); });
+}
+
 function connectSync(code){
   if(!code || !code.trim()) return;
   syncCode = code.trim();
@@ -500,6 +560,8 @@ function connectSync(code){
   if(syncUnsub) syncUnsub();
 
   const ref = db.collection("financeiro_v1").doc(syncCode);
+  if(gastosUnsub){ gastosUnsub(); gastosUnsub = null; }
+  let primeira = true;
   syncUnsub = ref.onSnapshot(
     (doc) => {
       setSyncDot('on');
@@ -508,6 +570,12 @@ function connectSync(code){
         return;
       }
       const norm = normalizeSavedData(doc.data());
+      if(primeira && !doc.metadata.fromCache){
+        primeira = false;
+        // envia primeiro o que foi editado offline, depois importa os gastos
+        if(norm && lastLocalSavedAt && new Date(lastLocalSavedAt) > new Date(norm.savedAt||0)) pushToCloud();
+        ouvirGastos(ref);
+      }
       if(!norm || !norm.savedAt) return;
       if(norm.savedAt === lastPushedAt) return;
       const cloudTime = new Date(norm.savedAt).getTime();
